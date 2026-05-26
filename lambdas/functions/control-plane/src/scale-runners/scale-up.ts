@@ -288,6 +288,97 @@ export async function createRunners(
   return instances;
 }
 
+// femtosense customization: idle-aware capacity check.
+// Returns runners (by GH runner id) that have the requested labels.
+// Used by scaleUp() to dedup launches against existing in-flight + idle
+// runners before calling CreateFleet.
+interface GhRunnerState {
+  id: number;
+  status: string;
+  busy: boolean;
+}
+
+async function listGitHubRunnersWithLabels(
+  octokit: Octokit,
+  runnerType: 'Org' | 'Repo',
+  group: string,
+  labelFilter: string[],
+): Promise<GhRunnerState[]> {
+  const out: GhRunnerState[] = [];
+  const matches = (r: { labels: { name: string }[] }) =>
+    labelFilter.every((l) => r.labels.some((rl) => rl.name === l));
+
+  if (runnerType === 'Org') {
+    const iter = octokit.paginate.iterator(octokit.actions.listSelfHostedRunnersForOrg, {
+      org: group,
+      per_page: 100,
+    });
+    for await (const { data } of iter) {
+      for (const r of data) {
+        if (matches(r as { labels: { name: string }[] })) {
+          out.push({ id: r.id, status: r.status, busy: r.busy });
+        }
+      }
+    }
+  } else {
+    const [owner, repo] = group.split('/');
+    const iter = octokit.paginate.iterator(octokit.actions.listSelfHostedRunnersForRepo, {
+      owner,
+      repo,
+      per_page: 100,
+    });
+    for await (const { data } of iter) {
+      for (const r of data) {
+        if (matches(r as { labels: { name: string }[] })) {
+          out.push({ id: r.id, status: r.status, busy: r.busy });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// femtosense customization: classify EC2 runners into "available" vs "busy/dead"
+// to compute how much pending capacity already exists for this pool.
+// "Available" = will accept the next queued job (whether currently in-flight,
+// registering, or registered+idle).
+function countAvailableCapacity(
+  ec2Runners: { instanceId: string; launchTime?: Date; runnerId?: string }[],
+  ghRunners: GhRunnerState[],
+  bootGraceMs: number,
+): number {
+  const ghById = new Map(ghRunners.map((r) => [String(r.id), r]));
+  const now = Date.now();
+  let available = 0;
+  for (const ec2 of ec2Runners) {
+    if (!ec2.runnerId) {
+      // EC2 instance tagged for our pool but ghr:github_runner_id not set yet.
+      // Tiny window between CreateFleet and tagRunnerId(). Counts as in-flight.
+      available++;
+      continue;
+    }
+    const gh = ghById.get(ec2.runnerId);
+    if (!gh) {
+      // Tagged but GH doesn't list it — was deregistered, scale-down will reap.
+      continue;
+    }
+    if (gh.status === 'online' && gh.busy === false) {
+      // Registered and idle — will pick up the next dispatched job for label.
+      available++;
+    } else if (
+      gh.status === 'offline' &&
+      ec2.launchTime &&
+      now - ec2.launchTime.getTime() < bootGraceMs
+    ) {
+      // JIT-config exists in GH but instance not yet checked in (booting).
+      // Within boot grace window — assume it will register and become idle.
+      available++;
+    }
+    // else: busy=true or offline-past-grace → not available
+  }
+  return available;
+}
+
 export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<string[]> {
   logger.info('Received scale up requests', {
     n_requests: payloads.length,
@@ -432,24 +523,59 @@ export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<stri
       continue;
     }
 
-    // Don't call the EC2 API if we can create an unlimited number of runners.
-    const currentRunners =
-      maximumRunners === -1 ? 0 : (await listEC2Runners({ environment, runnerType, runnerOwner: group })).length;
+    // femtosense customization: idle-aware scale-up.
+    // Fetch both EC2 instances + GH runner state, classify available capacity
+    // (in-flight + registering + registered-idle), and subtract that from
+    // demand before computing how many new instances to launch.
+    //
+    // Upstream only used `currentRunners` as a max-cap gate, never subtracted
+    // it from demand. That caused over-fire when prewarm / pool / re-deliveries
+    // produced in-flight runners that the next workflow_job webhook didn't see.
+    const ec2Runners = await listEC2Runners({ environment, runnerType, runnerOwner: group });
+    const currentRunners = ec2Runners.length;
+
+    const runnerLabelList = runnerLabels
+      .split(',')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    let availableCapacity = 0;
+    try {
+      const ghRunners = await listGitHubRunnersWithLabels(
+        githubInstallationClient,
+        runnerType,
+        group,
+        runnerLabelList,
+      );
+      const bootGraceMs = parseInt(process.env.RUNNER_BOOT_TIME_IN_MINUTES || '5') * 60 * 1000;
+      availableCapacity = countAvailableCapacity(ec2Runners, ghRunners, bootGraceMs);
+    } catch (e) {
+      // Fail-open: if GH API call fails, fall back to upstream behavior
+      // (no dedup) so we never starve the queue on transient GH outage.
+      logger.warn('idle-aware capacity check failed; falling back to upstream demand math', {
+        error: (e as Error).message,
+      });
+      availableCapacity = 0;
+    }
 
     logger.info('Current runners', {
       currentRunners,
+      availableCapacity,
       maximumRunners,
+      scaleUp,
     });
 
-    // Calculate how many runners we want to create.
+    // Subtract existing available capacity from demand first.
+    const dedupedDemand = Math.max(0, scaleUp - availableCapacity);
+
+    // Then cap by pool max (max - currentRunners since they all count toward limit).
     const newRunners =
       maximumRunners === -1
-        ? // If we don't have an upper limit, scale up by the number of new jobs.
-          scaleUp
-        : // Otherwise, we do have a limit, so work out if `scaleUp` would exceed it.
-          Math.min(scaleUp, maximumRunners - currentRunners);
+        ? dedupedDemand
+        : Math.min(dedupedDemand, Math.max(0, maximumRunners - currentRunners));
 
-    const missingInstanceCount = Math.max(0, scaleUp - newRunners);
+    // missingInstanceCount = jobs we can't fulfill (neither dedup absorption nor fresh launch).
+    // Same semantics as upstream — those messages get republished for retry.
+    const missingInstanceCount = Math.max(0, scaleUp - availableCapacity - newRunners);
 
     if (missingInstanceCount > 0) {
       logger.info('Not all runners will be created for this group, maximum number of runners reached.', {
