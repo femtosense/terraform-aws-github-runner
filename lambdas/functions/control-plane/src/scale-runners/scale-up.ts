@@ -342,7 +342,7 @@ async function listGitHubRunnersWithLabels(
 // to compute how much pending capacity already exists for this pool.
 // "Available" = will accept the next queued job (whether currently in-flight,
 // registering, or registered+idle).
-function countAvailableCapacity(
+export function countAvailableCapacity(
   ec2Runners: { instanceId: string; launchTime?: Date; runnerId?: string }[],
   ghRunners: GhRunnerState[],
   bootGraceMs: number,
