@@ -102,6 +102,42 @@ function getRunnerInfo(runningInstances: DescribeInstancesResult) {
   return runners;
 }
 
+// femtosense customization: claim-tag lookup. Returns true if any
+// running/pending EC2 instance is tagged with matching claim_(run_id|job_name|
+// matrix_key) for the given environment. Used by reactive scale-up to skip
+// launch when a prewarmed instance is already in flight for this exact job.
+export async function hasMatchingClaim(
+  environment: string,
+  runId: string,
+  jobName: string,
+  matrixKey: string,
+): Promise<boolean> {
+  const ec2 = getTracedAWSV3Client(new EC2Client({ region: process.env.AWS_REGION }));
+  try {
+    const resp: DescribeInstancesResult = await ec2.send(
+      new DescribeInstancesCommand({
+        Filters: [
+          { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
+          { Name: 'tag:ghr:environment', Values: [environment] },
+          { Name: 'tag:ghr:claim_run_id', Values: [runId] },
+          { Name: 'tag:ghr:claim_job_name', Values: [jobName] },
+          { Name: 'tag:ghr:claim_matrix_key', Values: [matrixKey || '_default'] },
+          { Name: 'instance-state-name', Values: ['pending', 'running'] },
+        ],
+      }),
+    );
+    for (const r of resp.Reservations || []) {
+      if ((r.Instances || []).length > 0) return true;
+    }
+    return false;
+  } catch (e) {
+    // Fail-open: any EC2 API error → assume no claim → reactive launches.
+    // Worst case is an extra orphan; never starves a real queued job.
+    logger.warn('claim-tag check failed; falling back to no-claim', { error: (e as Error).message });
+    return false;
+  }
+}
+
 export async function terminateRunner(instanceId: string): Promise<void> {
   logger.debug(`Runner '${instanceId}' will be terminated.`);
   const ec2 = getTracedAWSV3Client(new EC2Client({ region: process.env.AWS_REGION }));
@@ -249,6 +285,12 @@ async function createInstances(
   if (runnerParameters.tracingEnabled) {
     const traceId = tracer.getRootXrayTraceId();
     tags.push({ Key: 'ghr:trace_id', Value: traceId! });
+  }
+
+  // femtosense: claim tags piped through from scaleUp for prewarm-sourced
+  // launches, so a later reactive scale-up can find this instance by tag.
+  if (runnerParameters.extraTags && runnerParameters.extraTags.length > 0) {
+    tags.push(...runnerParameters.extraTags);
   }
 
   let fleet: CreateFleetResult;

@@ -4,7 +4,7 @@ import { getParameter, putParameter } from '@aws-github-runner/aws-ssm-util';
 import yn from 'yn';
 
 import { createGithubAppAuth, createGithubInstallationAuth, createOctokitClient } from '../github/auth';
-import { createRunner, listEC2Runners, tag, terminateRunner } from './../aws/runners';
+import { createRunner, hasMatchingClaim, listEC2Runners, tag, terminateRunner } from './../aws/runners';
 import { RunnerInputParameters } from './../aws/runners.d';
 import { metricGitHubAppRateLimit } from '../github/rate-limit';
 import { publishRetryMessage } from './job-retry';
@@ -32,6 +32,15 @@ export interface ActionRequestMessage {
   installationId: number;
   repoOwnerType: string;
   retryCounter?: number;
+  // femtosense: optional claim metadata, populated from SQS MessageAttributes
+  // when the message comes from the prewarm-launch-wrapper. Used to:
+  //   1. tag the launched EC2 instance with ghr:claim_(run_id|job_name|matrix_key)
+  //   2. let a later reactive scale-up identify the same job by tag and skip
+  //   3. bypass isJobQueued for prewarm sources (the workflow_job hasn't queued yet)
+  claimSource?: 'prewarm' | 'reactive';
+  claimRunId?: string;
+  claimJobName?: string;
+  claimMatrixKey?: string;
 }
 
 export interface ActionRequestMessageSQS extends ActionRequestMessage {
@@ -67,6 +76,9 @@ interface CreateEC2RunnerConfig {
   tracingEnabled?: boolean;
   onDemandFailoverOnError?: string[];
   scaleErrors: string[];
+  // femtosense: claim tags piped down to createInstances → CreateFleet
+  // TagSpecifications for prewarm-sourced launches.
+  extraTags?: { Key: string; Value: string }[];
 }
 
 function generateRunnerServiceConfig(githubRunnerConfig: CreateGitHubRunnerConfig, token: string) {
@@ -345,36 +357,32 @@ async function listGitHubRunnersWithLabels(
 export function countAvailableCapacity(
   ec2Runners: { instanceId: string; launchTime?: Date; runnerId?: string }[],
   ghRunners: GhRunnerState[],
-  bootGraceMs: number,
+  _bootGraceMs: number,
 ): number {
+  // Only count runners that are CURRENTLY online && !busy. In-flight runners
+  // (just-launched, not yet registered with GH) are ambiguous — they may
+  // already be claimed by an earlier queued workflow_job that we can't see
+  // from this scale-up invocation's view. Counting them as "available" over-
+  // dedups when consecutive queued events for the same pool arrive within
+  // the boot window (~90s), causing the second job to wait 5min for the
+  // job_retry SQS republish.
+  //
+  // Trade: prewarmed runners booting when a reactive workflow_job.queued
+  // webhook arrives will both launch (the prewarmed one finishes, the
+  // reactive orphans for ~6min until scale-down reaps it). Cost: ~$0.024
+  // per orphan, acceptable vs the engineer-time cost of under-fire.
+  //
+  // Idle runners (registered + !busy) are guaranteed available — they
+  // cannot have been claimed without becoming busy.
   const ghById = new Map(ghRunners.map((r) => [String(r.id), r]));
-  const now = Date.now();
   let available = 0;
   for (const ec2 of ec2Runners) {
-    if (!ec2.runnerId) {
-      // EC2 instance tagged for our pool but ghr:github_runner_id not set yet.
-      // Tiny window between CreateFleet and tagRunnerId(). Counts as in-flight.
-      available++;
-      continue;
-    }
+    if (!ec2.runnerId) continue;
     const gh = ghById.get(ec2.runnerId);
-    if (!gh) {
-      // Tagged but GH doesn't list it — was deregistered, scale-down will reap.
-      continue;
-    }
+    if (!gh) continue;
     if (gh.status === 'online' && gh.busy === false) {
-      // Registered and idle — will pick up the next dispatched job for label.
-      available++;
-    } else if (
-      gh.status === 'offline' &&
-      ec2.launchTime &&
-      now - ec2.launchTime.getTime() < bootGraceMs
-    ) {
-      // JIT-config exists in GH but instance not yet checked in (booting).
-      // Within boot grace window — assume it will register and become idle.
       available++;
     }
-    // else: busy=true or offline-past-grace → not available
   }
   return available;
 }
@@ -507,10 +515,48 @@ export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<stri
         },
       });
 
+      // femtosense: prewarm-sourced messages have ClaimSource=prewarm in SQS
+      // MessageAttributes. They bypass the GH "is this job queued?" check
+      // because the workflow_job hasn't been queued yet (we're firing ahead
+      // of the predecessor's completion). The launched instance is tagged
+      // with claim metadata so the eventual reactive workflow_job.queued
+      // event can identify + skip.
+      if (message.claimSource === 'prewarm') {
+        scaleUp++;
+        queuedMessages.push(message);
+        continue;
+      }
+
       if (enableJobQueuedCheck && !(await isJobQueued(githubInstallationClient, message))) {
         messageLogger.info('No runner will be created, job is not queued.');
-
         continue;
+      }
+
+      // femtosense: reactive path — check if a prewarmed instance is already
+      // in flight for this exact (run_id, job_name, matrix_key). If yes, skip
+      // launch (prewarm will serve the job; this avoids over-fire).
+      try {
+        const jobInfo = await githubInstallationClient.actions.getJobForWorkflowRun({
+          job_id: message.id,
+          owner: message.repositoryOwner,
+          repo: message.repositoryName,
+        });
+        const fullName = jobInfo.data.name || '';
+        const parts = fullName.split(' / ');
+        const baseJobName = parts[0]?.trim() || fullName;
+        const matrixKey = parts.length > 1 ? parts.slice(1).join(' / ').trim() : '_default';
+        const runIdStr = String(jobInfo.data.run_id || '');
+        if (runIdStr && (await hasMatchingClaim(environment, runIdStr, baseJobName, matrixKey))) {
+          messageLogger.info('Existing claim tag matched; prewarmed instance serves this job, skipping launch.', {
+            run_id: runIdStr, base_job_name: baseJobName, matrix_key: matrixKey,
+          });
+          continue;
+        }
+      } catch (e) {
+        // Fail-open: GH API error → assume no claim → proceed with launch.
+        messageLogger.warn('claim-tag check failed; firing reactive launch anyway', {
+          error: (e as Error).message,
+        });
       }
 
       scaleUp++;
@@ -605,40 +651,99 @@ export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<stri
       newRunners,
     });
 
-    const instances = await createRunners(
-      {
-        ephemeral: ephemeralEnabled,
-        enableJitConfig,
-        ghesBaseUrl,
-        runnerLabels,
-        runnerGroup,
-        runnerNamePrefix,
-        runnerOwner: group,
-        runnerType,
-        disableAutoUpdate,
-        ssmTokenPath,
-        ssmConfigPath,
-        ssmParameterStoreTags,
-      },
-      {
-        ec2instanceCriteria: {
-          instanceTypes,
-          targetCapacityType: instanceTargetCapacityType,
-          maxSpotPrice: instanceMaxSpotPrice,
-          instanceAllocationStrategy: instanceAllocationStrategy,
+    // femtosense: split prewarm-sourced from reactive in the queue. Prewarm
+    // messages each launch their own instance with claim_* TagSpecifications
+    // (CreateFleet applies tags atomically — no post-launch tag race).
+    // Reactive messages share a single batched CreateFleet call as before.
+    const prewarmMessages = queuedMessages.filter((m) => m.claimSource === 'prewarm');
+    const reactiveCount = Math.max(0, newRunners - prewarmMessages.length);
+    const instances: string[] = [];
+
+    for (const pmsg of prewarmMessages) {
+      const claimTags = [
+        { Key: 'ghr:claim_run_id', Value: pmsg.claimRunId || '' },
+        { Key: 'ghr:claim_job_name', Value: pmsg.claimJobName || '' },
+        { Key: 'ghr:claim_matrix_key', Value: pmsg.claimMatrixKey || '_default' },
+      ];
+      try {
+        const prewarmInstances = await createRunners(
+          {
+            ephemeral: ephemeralEnabled,
+            enableJitConfig,
+            ghesBaseUrl,
+            runnerLabels,
+            runnerGroup,
+            runnerNamePrefix,
+            runnerOwner: group,
+            runnerType,
+            disableAutoUpdate,
+            ssmTokenPath,
+            ssmConfigPath,
+            ssmParameterStoreTags,
+          },
+          {
+            ec2instanceCriteria: {
+              instanceTypes,
+              targetCapacityType: instanceTargetCapacityType,
+              maxSpotPrice: instanceMaxSpotPrice,
+              instanceAllocationStrategy: instanceAllocationStrategy,
+            },
+            environment,
+            launchTemplateName,
+            subnets,
+            amiIdSsmParameterName,
+            tracingEnabled,
+            onDemandFailoverOnError,
+            scaleErrors,
+            extraTags: claimTags,
+          },
+          1,
+          githubInstallationClient,
+          'scale-up-lambda',
+        );
+        instances.push(...prewarmInstances);
+      } catch (e) {
+        logger.warn('Prewarm launch failed', { error: (e as Error).message, claim: claimTags });
+      }
+    }
+
+    if (reactiveCount > 0) {
+      const reactiveInstances = await createRunners(
+        {
+          ephemeral: ephemeralEnabled,
+          enableJitConfig,
+          ghesBaseUrl,
+          runnerLabels,
+          runnerGroup,
+          runnerNamePrefix,
+          runnerOwner: group,
+          runnerType,
+          disableAutoUpdate,
+          ssmTokenPath,
+          ssmConfigPath,
+          ssmParameterStoreTags,
         },
-        environment,
-        launchTemplateName,
-        subnets,
-        amiIdSsmParameterName,
-        tracingEnabled,
-        onDemandFailoverOnError,
-        scaleErrors,
-      },
-      newRunners,
-      githubInstallationClient,
-      'scale-up-lambda',
-    );
+        {
+          ec2instanceCriteria: {
+            instanceTypes,
+            targetCapacityType: instanceTargetCapacityType,
+            maxSpotPrice: instanceMaxSpotPrice,
+            instanceAllocationStrategy: instanceAllocationStrategy,
+          },
+          environment,
+          launchTemplateName,
+          subnets,
+          amiIdSsmParameterName,
+          tracingEnabled,
+          onDemandFailoverOnError,
+          scaleErrors,
+        },
+        reactiveCount,
+        githubInstallationClient,
+        'scale-up-lambda',
+      );
+      instances.push(...reactiveInstances);
+    }
 
     // Not all runners we wanted were created, let's reject enough items so that
     // number of entries will be retried.

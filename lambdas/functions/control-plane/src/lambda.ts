@@ -17,7 +17,7 @@ export async function scaleUpHandler(event: SQSEvent, context: Context): Promise
   const sqsMessages: ActionRequestMessageSQS[] = [];
   const warnedEventSources = new Set<string>();
 
-  for (const { body, eventSource, messageId } of event.Records) {
+  for (const { body, eventSource, messageId, messageAttributes } of event.Records) {
     if (eventSource !== 'aws:sqs') {
       if (!warnedEventSources.has(eventSource)) {
         logger.warn('Ignoring non-sqs event source', { eventSource });
@@ -28,6 +28,15 @@ export async function scaleUpHandler(event: SQSEvent, context: Context): Promise
     }
 
     const payload = JSON.parse(body) as ActionRequestMessage;
+    // femtosense: parse claim metadata from MessageAttributes if present
+    // (set by prewarm-launch-wrapper when sending a prewarm-sourced launch)
+    const attrs = messageAttributes || {};
+    if (attrs.ClaimSource?.stringValue) {
+      payload.claimSource = attrs.ClaimSource.stringValue as 'prewarm' | 'reactive';
+      payload.claimRunId = attrs.ClaimRunId?.stringValue;
+      payload.claimJobName = attrs.ClaimJobName?.stringValue;
+      payload.claimMatrixKey = attrs.ClaimMatrixKey?.stringValue;
+    }
     sqsMessages.push({ ...payload, messageId });
   }
 

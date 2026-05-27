@@ -48,4 +48,8 @@ export interface RunnerInputParameters {
   tracingEnabled?: boolean;
   onDemandFailoverOnError?: string[];
   scaleErrors: string[];
+  // femtosense: claim tags applied to launched instances. Used by prewarm
+  // path so reactive scale-up can identify which queued job a launched
+  // runner was meant to serve.
+  extraTags?: { Key: string; Value: string }[];
 }
