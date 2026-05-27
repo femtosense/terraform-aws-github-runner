@@ -8,7 +8,8 @@
                 "ec2:DescribeTags",
                 "ec2:RunInstances",
                 "ec2:CreateFleet",
-                "ec2:CreateTags"
+                "ec2:CreateTags",
+                "ec2:GetSpotPlacementScores"
             ],
             "Resource": [
                 "*"
@@ -47,6 +48,16 @@
             ],
             "Resource": [
                 "${ssm_ami_id_parameter_arn}"
+            ]
+        },
+        {
+            "Effect": "Allow",
+            "Action": [
+                "ssm:GetParameter",
+                "ssm:GetParameters"
+            ],
+            "Resource": [
+                "arn:aws:ssm:*:*:parameter/femto-gh/spot-scores/*"
             ]
         },
         {

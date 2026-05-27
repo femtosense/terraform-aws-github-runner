@@ -4,7 +4,14 @@ import { getParameter, putParameter } from '@aws-github-runner/aws-ssm-util';
 import yn from 'yn';
 
 import { createGithubAppAuth, createGithubInstallationAuth, createOctokitClient } from '../github/auth';
-import { createRunner, hasMatchingClaim, listEC2Runners, tag, terminateRunner } from './../aws/runners';
+import {
+  createRunner,
+  hasMatchingClaim,
+  listEC2Runners,
+  pickInstanceTypesByScore,
+  tag,
+  terminateRunner,
+} from './../aws/runners';
 import { RunnerInputParameters } from './../aws/runners.d';
 import { metricGitHubAppRateLimit } from '../github/rate-limit';
 import { publishRetryMessage } from './job-retry';
@@ -651,6 +658,11 @@ export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<stri
       newRunners,
     });
 
+    // femtosense: reorder the priority list so the most spot-available type
+    // (placement score >= threshold) leads, with the rest as in-fleet fallback.
+    // Fail-open: returns the original order on any error/throttle/no-score.
+    const orderedInstanceTypes = await pickInstanceTypesByScore(instanceTypes, newRunners);
+
     // femtosense: split prewarm-sourced from reactive in the queue. Prewarm
     // messages each launch their own instance with claim_* TagSpecifications
     // (CreateFleet applies tags atomically — no post-launch tag race).
@@ -683,7 +695,7 @@ export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<stri
           },
           {
             ec2instanceCriteria: {
-              instanceTypes,
+              instanceTypes: orderedInstanceTypes,
               targetCapacityType: instanceTargetCapacityType,
               maxSpotPrice: instanceMaxSpotPrice,
               instanceAllocationStrategy: instanceAllocationStrategy,
@@ -725,7 +737,7 @@ export async function scaleUp(payloads: ActionRequestMessageSQS[]): Promise<stri
         },
         {
           ec2instanceCriteria: {
-            instanceTypes,
+            instanceTypes: orderedInstanceTypes,
             targetCapacityType: instanceTargetCapacityType,
             maxSpotPrice: instanceMaxSpotPrice,
             instanceAllocationStrategy: instanceAllocationStrategy,
